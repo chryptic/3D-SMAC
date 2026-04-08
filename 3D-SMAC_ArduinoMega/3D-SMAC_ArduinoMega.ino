@@ -1,53 +1,96 @@
 #include <AccelStepper.h>
 #include <EEPROM.h>
+#include <LiquidCrystal.h>
 
 // ============================================================
-// PIN DEFINITIONS (PER YOUR REQUEST)
+// PIN DEFINITIONS
 // ============================================================
-// Axis 1 (turntable) step/dir/enable
+// Axis 1 (turntable)
 const uint8_t A1_STEP_PIN = 5;
 const uint8_t A1_DIR_PIN  = 4;
 const uint8_t A1_EN_PIN   = 6;   // set to 255 if not used
 
-// Axis 2 (linear) step/dir/enable
+// Axis 2 (linear)
 const uint8_t A2_STEP_PIN = 8;
 const uint8_t A2_DIR_PIN  = 7;
 const uint8_t A2_EN_PIN   = 9;   // set to 255 if not used
 
-// Axis 2 limit switches (NC)
-const uint8_t LIM_HOME_PIN = 23;  // home side limit (NC)
-const uint8_t LIM_FAR_PIN  = 22;  // far side limit (NC)
+// Axis 3 (camera)
+const uint8_t A3_STEP_PIN = 11;
+const uint8_t A3_DIR_PIN  = 10;
+const uint8_t A3_EN_PIN   = 12;
 
-// Start switch (NC) - UPDATED
-const uint8_t START_PIN    = 24; // NC start switch
+// Axis 2 limit switches (NC)
+const uint8_t LIM_HOME_PIN = 23;  // home side (NC)
+const uint8_t LIM_FAR_PIN  = 22;  // far side (NC)
+
+// Axis 3 switches (NC)
+const uint8_t A3_HOME_PIN  = 30;  // home side (NC)
+const uint8_t A3_FAR_PIN   = 31;  // far side (NC)
+
+// Start / Stop / Pause
+const uint8_t START_PIN = 24;     // NC
+const uint8_t STOP_PIN  = 28;     // E-Stop (active HIGH)
+const uint8_t PAUSE_PIN = 29;     // NC momentary
 
 // ============================================================
-// AXIS2 STATE MACHINE (define before any functions using it)
+// LCD PINS (PER YOUR ASSIGNMENTS)
+// ============================================================
+const uint8_t LCD_RS = 40;
+const uint8_t LCD_EN = 41;
+const uint8_t LCD_D4 = 42;
+const uint8_t LCD_D5 = 43;
+const uint8_t LCD_D6 = 44;
+const uint8_t LCD_D7 = 45;
+
+LiquidCrystal lcd(LCD_RS, LCD_EN, LCD_D4, LCD_D5, LCD_D6, LCD_D7);
+
+// ============================================================
+// STATE ENUMS (MUST BE EARLY)
 // ============================================================
 enum Axis2State : uint8_t {
-  A2_WAIT_FOR_START,      // wait for first START
+  A2_WAIT_FOR_START,
   A2_INIT,
   A2_HOME_TOWARD_SWITCH,
   A2_HOME_BACKOFF,
   A2_DECIDE_MEASURE_OR_USE_EEPROM,
-  A2_SEEK_FAR_SWITCH,     // only if measuring
-  A2_FAR_BACKOFF,         // only if measuring
-  A2_READY,               // compute endpoints, mark calibrated
-  A2_WAIT_TO_RUN,         // Option B: wait for second START
+  A2_SEEK_FAR_SWITCH,
+  A2_FAR_BACKOFF,
+  A2_READY,
+  A2_POSITION_FOR_RUN,          // move to cycleMax so half-cycle 0 is DOWN
   A2_CYCLING,
-  A2_ERROR
+  A2_ERROR,
+
+  // E-Stop recovery
+  A2_ESTOP_WAIT_START,
+  A2_ESTOP_REHOME,              // rehome A2 and A3
+  A2_ESTOP_REHOME_BACKOFF,
+  A2_ESTOP_RETURN_LAST,
+  A2_ESTOP_PAUSED_WAIT_PAUSE
 };
 
-Axis2State axis2State = A2_WAIT_FOR_START;
+enum Axis3CalState : uint8_t {
+  A3C_IDLE,
+  A3C_HOME_TOWARD_SWITCH,
+  A3C_HOME_BACKOFF,
+  A3C_SEEK_FAR_SWITCH,
+  A3C_FAR_BACKOFF,
+  A3C_READY
+};
+
+enum CameraPos : uint8_t { CAM_LOW, CAM_LEVEL, CAM_HIGH };
+
+enum CyclePhase : uint8_t {
+  CP_PREP_CAMERA,   // move A3 to next camera position
+  CP_MOVE_AXIS2     // run A2 half-cycle move
+};
 
 // ============================================================
-// SWITCH LOGIC + DEBOUNCE (NC + INPUT_PULLUP)
+// SWITCH LOGIC + DEBOUNCE
 // ============================================================
-// INPUT_PULLUP + NC-to-GND wiring:
-// not pressed (closed) => LOW
-// pressed (opens)      => HIGH
-const uint8_t PRESSED_LEVEL = HIGH;
-const uint16_t DEBOUNCE_MS  = 25;
+const uint8_t NC_PRESSED_LEVEL  = HIGH; // NC opens when pressed => HIGH
+const uint8_t STOP_ACTIVE_LEVEL = HIGH; // E-Stop pressed => HIGH
+const uint16_t DEBOUNCE_MS      = 25;
 
 struct DebouncedSwitch {
   uint8_t pin;
@@ -67,7 +110,6 @@ struct DebouncedSwitch {
 
   void update() {
     prevStableState = stableState;
-
     bool raw = digitalRead(pin);
     if (raw != lastRaw) {
       lastRaw = raw;
@@ -78,24 +120,23 @@ struct DebouncedSwitch {
     }
   }
 
-  bool pressed() const { return stableState == PRESSED_LEVEL; }
-  bool released() const { return stableState != PRESSED_LEVEL; }
+  bool changed() const { return stableState != prevStableState; }
 
-  bool roseToPressed() const {
-    return (prevStableState != PRESSED_LEVEL) && (stableState == PRESSED_LEVEL);
+  bool ncPressed()  const { return stableState == NC_PRESSED_LEVEL; }
+  bool ncReleased() const { return stableState != NC_PRESSED_LEVEL; }
+
+  bool roseToNcPressed() const {
+    return (prevStableState != NC_PRESSED_LEVEL) && (stableState == NC_PRESSED_LEVEL);
   }
-  bool fellToReleased() const {
-    return (prevStableState == PRESSED_LEVEL) && (stableState != PRESSED_LEVEL);
-  }
-  bool changed() const {
-    return stableState != prevStableState;
+  bool fellToNcReleased() const {
+    return (prevStableState == NC_PRESSED_LEVEL) && (stableState != NC_PRESSED_LEVEL);
   }
 };
 
-DebouncedSwitch swHome, swFar, swStart;
+DebouncedSwitch swA2Home, swA2Far, swA3Home, swA3Far, swStart, swStop, swPause;
 
 // ============================================================
-// MOTION VARIABLES (USER-TUNABLE)
+// MOTION VARIABLES (TUNABLE)
 // ============================================================
 // Axis 1
 float axis1MaxSpeed = 2000.0f;
@@ -103,71 +144,60 @@ float axis1Accel    = 1200.0f;
 int   axis1Dir      = +1;
 
 // Axis 2
-float axis2MaxSpeed       = 1500.0f;
-float axis2Accel          = 1000.0f;
-float axis2HomeSpeed      = 600.0f;
-long  axis2BackoffSteps   = 300;
+float axis2MaxSpeed     = 1500.0f;
+float axis2Accel        = 1000.0f;
+float axis2HomeSpeed    = 600.0f;
+long  axis2BackoffSteps = 300;
 long  offsetFromEndsSteps = 800;
-long  cycleCount          = 10;
+long  cycleCount = 10;  // round trips
 
-// EEPROM behavior - UPDATED per your request
+// Axis 3
+float axis3MaxSpeed     = 1200.0f;
+float axis3Accel        = 800.0f;
+float axis3HomeSpeed    = 500.0f;
+long  axis3BackoffSteps = 200;
+
+// Camera offsets (optional, to stay away from hard limits)
+long cameraLowOffsetSteps  = 0;
+long cameraHighOffsetSteps = 0;
+
+// EEPROM behavior (as you had)
 bool clearEepromAndUseRAM = true;
 
 // ============================================================
-// INTERNAL STATE STORAGE
-// ============================================================
-long axis2TravelSteps = 0;
-long axis2MinPos = 0;
-long axis2MaxPos = 0;
-long halfMovesRemaining = 0;
-
-long cycleMinPos = 0;
-long cycleMaxPos = 0;
-bool cycleEndpointsValid = false;
-
-// START option B
-bool programStarted = false;   // first START press
-bool runCommanded   = false;   // second START press
-bool pendingRun     = false;   // second press queued before calibration finishes
-bool startArmed     = false;
-
-// Axis1 gating
-bool axis2Calibrated = false;
-bool axis1Started    = false;
-
-// Live switch monitor (compile-time default)
-bool liveMonitorEnabled = true;
-
-// ============================================================
-// EEPROM FORMAT
+// EEPROM STORAGE (A2 + A3 travel)
 // ============================================================
 struct EepromData {
   uint32_t magic;
-  int32_t  travelSteps;
+  int32_t  a2Travel;
+  int32_t  a3Travel;
 };
 const uint32_t EEPROM_MAGIC = 0xA2B2C2D2;
 const int EEPROM_ADDR = 0;
 
-bool loadTravelFromEEPROM(long &travelOut) {
+bool loadTravelFromEEPROM(long &a2Out, long &a3Out) {
   EepromData d;
   EEPROM.get(EEPROM_ADDR, d);
   if (d.magic != EEPROM_MAGIC) return false;
-  if (d.travelSteps <= 0) return false;
-  travelOut = (long)d.travelSteps;
+  if (d.a2Travel <= 0 || d.a3Travel <= 0) return false;
+  a2Out = (long)d.a2Travel;
+  a3Out = (long)d.a3Travel;
   return true;
 }
 
-void saveTravelToEEPROM(long travelSteps) {
+void saveTravelToEEPROM(long a2Travel, long a3Travel) {
   EepromData d;
   d.magic = EEPROM_MAGIC;
-  d.travelSteps = (int32_t)travelSteps;
+  d.a2Travel = (int32_t)a2Travel;
+  d.a3Travel = (int32_t)a3Travel;
   EEPROM.put(EEPROM_ADDR, d);
 }
 
 void invalidateEEPROM() {
   EepromData d;
   d.magic = 0;
-  d.travelSteps = 0;
+  d.a2Travel = 0;
+  d.a3Travel = 0;
   EEPROM.put(EEPROM_ADDR, d);
 }
 
@@ -176,24 +206,115 @@ void invalidateEEPROM() {
 // ============================================================
 AccelStepper axis1(AccelStepper::DRIVER, A1_STEP_PIN, A1_DIR_PIN);
 AccelStepper axis2(AccelStepper::DRIVER, A2_STEP_PIN, A2_DIR_PIN);
+AccelStepper axis3(AccelStepper::DRIVER, A3_STEP_PIN, A3_DIR_PIN);
 
 // ============================================================
-// SERIAL LOGGING HELPERS
+// GLOBAL STATE
+// ============================================================
+Axis2State axis2State = A2_WAIT_FOR_START;
+Axis3CalState axis3CalState = A3C_IDLE;
+
+bool liveMonitorEnabled = true;
+
+// Start option B
+bool programStarted = false;
+bool runCommanded   = false;
+bool pendingRun     = false;
+bool startArmed     = false;
+
+// Pause + E-stop
+bool pauseLatched = false;
+bool estopActive = false;
+bool estopWasActive = false;
+bool estopRecoveryNeeded = false;
+
+// Calibration flags
+bool axis2Calibrated = false;
+bool axis3Calibrated = false;
+
+// Axis ranges
+long a2MinPos = 0, a2MaxPos = 0, a2TravelSteps = 0;
+long a3MinPos = 0, a3MaxPos = 0, a3TravelSteps = 0;
+
+// Axis2 cycle endpoints
+long a2CycleMin = 0, a2CycleMax = 0;
+
+// Camera positions
+long cameraLowPos = 0, cameraLevelPos = 0, cameraHighPos = 0;
+CameraPos cameraTargetName = CAM_LEVEL;
+
+// Cycling coordination
+CyclePhase cyclePhase = CP_PREP_CAMERA;
+uint8_t halfCycleIndexMod6 = 0;
+bool halfCycleDown = true; // first half-cycle is DOWN per your spec
+bool cameraCommanded = false;
+
+long halfMovesRemaining = 0;
+
+// Axis 1 run gating
+bool axis1Started = false;
+
+// -------- E-Stop resume snapshots (Option A) --------
+long a2LastPosBeforeStop = 0;
+long a3LastPosBeforeStop = 0;
+long a2TargetBeforeStop  = 0;
+long a3TargetBeforeStop  = 0;
+Axis2State axis2StateBeforeStop = A2_WAIT_FOR_START;
+CyclePhase cyclePhaseBeforeStop = CP_PREP_CAMERA;
+uint8_t halfCycleIndexBeforeStop = 0;
+bool halfCycleDownBeforeStop = true;
+long halfMovesBeforeStop = 0;
+CameraPos camNameBeforeStop = CAM_LEVEL;
+bool resumeFromEStopPending = false;
+
+// ============================================================
+// CAMERA PATTERN (6 half-cycles, starting at half-cycle 0)
+// Pattern: LEVEL, HIGH, LOW, LEVEL, LOW, HIGH
+// ============================================================
+const CameraPos cameraPattern[6] = {
+  CAM_LEVEL, CAM_HIGH, CAM_LOW, CAM_LEVEL, CAM_LOW, CAM_HIGH
+};
+
+const char* camName(CameraPos c) {
+  switch (c) {
+    case CAM_LOW: return "LOW";
+    case CAM_LEVEL: return "LEVEL";
+    case CAM_HIGH: return "HIGH";
+    default: return "UNK";
+  }
+}
+
+long cameraPosToSteps(CameraPos c) {
+  switch (c) {
+    case CAM_LOW:   return cameraLowPos;
+    case CAM_LEVEL: return cameraLevelPos;
+    case CAM_HIGH:  return cameraHighPos;
+    default:        return cameraLevelPos;
+  }
+}
+
+// ============================================================
+// LOGGING
 // ============================================================
 const char* axis2StateName(Axis2State s) {
   switch (s) {
-    case A2_WAIT_FOR_START:               return "A2_WAIT_FOR_START";
-    case A2_INIT:                         return "A2_INIT";
-    case A2_HOME_TOWARD_SWITCH:           return "A2_HOME_TOWARD_SWITCH";
-    case A2_HOME_BACKOFF:                 return "A2_HOME_BACKOFF";
-    case A2_DECIDE_MEASURE_OR_USE_EEPROM: return "A2_DECIDE_MEASURE_OR_USE_EEPROM";
-    case A2_SEEK_FAR_SWITCH:              return "A2_SEEK_FAR_SWITCH";
-    case A2_FAR_BACKOFF:                  return "A2_FAR_BACKOFF";
-    case A2_READY:                        return "A2_READY";
-    case A2_WAIT_TO_RUN:                  return "A2_WAIT_TO_RUN";
-    case A2_CYCLING:                      return "A2_CYCLING";
-    case A2_ERROR:                        return "A2_ERROR";
-    default:                              return "UNKNOWN";
+    case A2_WAIT_FOR_START: return "WAIT_ST";
+    case A2_INIT: return "INIT";
+    case A2_HOME_TOWARD_SWITCH: return "A2_HOME";
+    case A2_HOME_BACKOFF: return "A2_BKOF";
+    case A2_DECIDE_MEASURE_OR_USE_EEPROM: return "DECIDE";
+    case A2_SEEK_FAR_SWITCH: return "A2_MEAS";
+    case A2_FAR_BACKOFF: return "A2_FBK";
+    case A2_READY: return "READY";
+    case A2_POSITION_FOR_RUN: return "POSRUN";
+    case A2_CYCLING: return "CYCLE";
+    case A2_ERROR: return "ERROR";
+    case A2_ESTOP_WAIT_START: return "ES_WST";
+    case A2_ESTOP_REHOME: return "ES_HOM";
+    case A2_ESTOP_REHOME_BACKOFF: return "ES_BKO";
+    case A2_ESTOP_RETURN_LAST: return "ES_RET";
+    case A2_ESTOP_PAUSED_WAIT_PAUSE: return "ES_PAU";
+    default: return "UNK";
   }
 }
 
@@ -217,107 +338,7 @@ void setAxis2State(Axis2State newState) {
 }
 
 // ============================================================
-// STARTUP DIAGNOSTICS
-// ============================================================
-void printSwitchStatus(const __FlashStringHelper* label, uint8_t pin) {
-  bool raw = digitalRead(pin);
-  Serial.print(F("  "));
-  Serial.print(label);
-  Serial.print(F(" (D"));
-  Serial.print(pin);
-  Serial.print(F(") raw="));
-  Serial.print(raw ? F("HIGH") : F("LOW"));
-  Serial.print(F(" => "));
-  Serial.println((raw == PRESSED_LEVEL) ? F("PRESSED") : F("RELEASED"));
-}
-
-void printStartupDiagnostics() {
-  Serial.println();
-  Serial.println(F("========== STARTUP DIAGNOSTICS =========="));
-
-  Serial.println(F("Pin map:"));
-  Serial.print(F("  Axis1: STEP=D")); Serial.print(A1_STEP_PIN);
-  Serial.print(F(" DIR=D"));          Serial.print(A1_DIR_PIN);
-  Serial.print(F(" EN=D"));           Serial.println(A1_EN_PIN);
-
-  Serial.print(F("  Axis2: STEP=D")); Serial.print(A2_STEP_PIN);
-  Serial.print(F(" DIR=D"));          Serial.print(A2_DIR_PIN);
-  Serial.print(F(" EN=D"));           Serial.println(A2_EN_PIN);
-
-  Serial.print(F("  Limits: HOME=D")); Serial.print(LIM_HOME_PIN);
-  Serial.print(F(" FAR=D"));           Serial.println(LIM_FAR_PIN);
-
-  Serial.print(F("  START: D"));       Serial.println(START_PIN);
-
-  Serial.println(F("Switch logic (NC + INPUT_PULLUP):"));
-  Serial.println(F("  Not pressed (NC closed to GND) => LOW => RELEASED"));
-  Serial.println(F("  Pressed (NC opens)            => HIGH => PRESSED"));
-
-  Serial.println(F("Current switch readings:"));
-  printSwitchStatus(F("HOME"),  LIM_HOME_PIN);
-  printSwitchStatus(F("FAR"),   LIM_FAR_PIN);
-  printSwitchStatus(F("START"), START_PIN);
-
-  long stored;
-  bool ok = loadTravelFromEEPROM(stored);
-  Serial.print(F("EEPROM travel stored: "));
-  if (ok) {
-    Serial.print(F("VALID, travelSteps="));
-    Serial.println(stored);
-  } else {
-    Serial.println(F("INVALID / NOT SET"));
-  }
-
-  Serial.println(F("Config snapshot:"));
-  Serial.print(F("  clearEepromAndUseRAM=")); Serial.println(clearEepromAndUseRAM ? F("true") : F("false"));
-  Serial.print(F("  offsetFromEndsSteps="));  Serial.println(offsetFromEndsSteps);
-  Serial.print(F("  cycleCount(round trips)=")); Serial.println(cycleCount);
-  Serial.print(F("  axis1MaxSpeed=")); Serial.print(axis1MaxSpeed); Serial.print(F("  axis1Accel=")); Serial.println(axis1Accel);
-  Serial.print(F("  axis2MaxSpeed=")); Serial.print(axis2MaxSpeed); Serial.print(F("  axis2Accel=")); Serial.println(axis2Accel);
-
-  Serial.print(F("Live switch monitor="));
-  Serial.println(liveMonitorEnabled ? F("ON (send 'm' to toggle)") : F("OFF (send 'm' to toggle)"));
-
-  Serial.println(F("========================================="));
-  Serial.println();
-}
-
-// ============================================================
-// LIVE SWITCH MONITOR MODE
-// ============================================================
-void reportSwitch(const __FlashStringHelper* name, const DebouncedSwitch& sw) {
-  Serial.print(millis());
-  Serial.print(F(" ms | SW "));
-  Serial.print(name);
-  Serial.print(F(" -> "));
-  Serial.print(sw.pressed() ? F("PRESSED") : F("RELEASED"));
-  Serial.print(F(" (raw="));
-  Serial.print(sw.stableState ? F("HIGH") : F("LOW"));
-  Serial.println(F(")"));
-}
-
-void updateLiveSwitchMonitor() {
-  // Optional toggle via Serial
-  while (Serial.available() > 0) {
-    char c = Serial.read();
-    if (c == 'm' || c == 'M') {
-      liveMonitorEnabled = !liveMonitorEnabled;
-      Serial.print(millis());
-      Serial.print(F(" ms | Live switch monitor "));
-      Serial.println(liveMonitorEnabled ? F("ENABLED") : F("DISABLED"));
-    }
-  }
-
-  if (!liveMonitorEnabled) return;
-
-  // Print only on debounced state changes
-  if (swHome.changed())  reportSwitch(F("HOME"),  swHome);
-  if (swFar.changed())   reportSwitch(F("FAR"),   swFar);
-  if (swStart.changed()) reportSwitch(F("START"), swStart);
-}
-
-// ============================================================
-// HELPERS
+// DRIVER ENABLE CONTROL
 // ============================================================
 void enableDriver(uint8_t enPin, bool enable) {
   if (enPin == 255) return;
@@ -325,47 +346,359 @@ void enableDriver(uint8_t enPin, bool enable) {
   digitalWrite(enPin, enable ? LOW : HIGH);
 }
 
+void setDriversEnabled(bool enabled) {
+  enableDriver(A1_EN_PIN, enabled);
+  enableDriver(A2_EN_PIN, enabled);
+  enableDriver(A3_EN_PIN, enabled);
+}
+
 // ============================================================
-// START LOGIC (Option B)
+// MOTION PERMISSION
+// ============================================================
+bool motionAllowed() {
+  if (estopActive) return false;
+  if (estopRecoveryNeeded) return false;
+  if (pauseLatched) return false;
+  return true;
+}
+
+// ============================================================
+// LCD (NON-BLOCKING, CHANGE-DETECTED)
+// ============================================================
+char lcdLast[4][21] = { "", "", "", "" };
+uint32_t lcdLastUpdateMs = 0;
+const uint16_t LCD_UPDATE_MS = 200;
+
+void lcdWriteLine(uint8_t row, const char* text) {
+  char buf[21];
+  snprintf(buf, sizeof(buf), "%-20.20s", text);
+  if (strncmp(buf, lcdLast[row], 20) != 0) {
+    lcd.setCursor(0, row);
+    lcd.print(buf);
+    strncpy(lcdLast[row], buf, 20);
+    lcdLast[row][20] = '\0';
+  }
+}
+
+const char* machineModeText() {
+  if (estopActive) return "E-STOP ACTIVE";
+  if (estopRecoveryNeeded || axis2State == A2_ESTOP_WAIT_START) return "E-STOP REL WAIT";
+  if (axis2State == A2_ESTOP_REHOME || axis2State == A2_ESTOP_REHOME_BACKOFF || axis2State == A2_ESTOP_RETURN_LAST)
+    return "RECOVERING";
+  if (axis2State == A2_ESTOP_PAUSED_WAIT_PAUSE) return "RECOVERED PAUSE";
+  if (axis2State == A2_ERROR) return "ERROR";
+  if (!programStarted) return "IDLE:PRESS START";
+  if (!axis2Calibrated || !axis3Calibrated) return "CALIBRATING";
+  if (pauseLatched) return "PAUSED";
+  if (!runCommanded) return "READY:PRESS START";
+  if (axis2State == A2_CYCLING) return "RUNNING";
+  return "STATUS";
+}
+
+void updateLCD() {
+  uint32_t now = millis();
+  if (now - lcdLastUpdateMs < LCD_UPDATE_MS) return;
+  lcdLastUpdateMs = now;
+
+  char l0[21];
+  snprintf(l0, sizeof(l0), "MODE:%-15.15s", machineModeText());
+  lcdWriteLine(0, l0);
+
+  char l1[21];
+  snprintf(l1, sizeof(l1), "A2:%-6.6s CAM:%-6.6s", axis2StateName(axis2State), camName(cameraTargetName));
+  lcdWriteLine(1, l1);
+
+  char l2[21];
+  snprintf(l2, sizeof(l2), "A2:%ld HM:%ld", axis2.currentPosition(),
+           (halfMovesRemaining > 0 ? halfMovesRemaining : 0));
+  lcdWriteLine(2, l2);
+
+  char l3[21];
+  snprintf(l3, sizeof(l3), "A3:%ld T:%ld", axis3.currentPosition(), axis3.targetPosition());
+  lcdWriteLine(3, l3);
+}
+
+// ============================================================
+// LIVE SWITCH MONITOR (toggle with 'm')
+// ============================================================
+void reportSwitch(const __FlashStringHelper* name, const DebouncedSwitch& sw) {
+  Serial.print(millis());
+  Serial.print(F(" ms | SW "));
+  Serial.print(name);
+  Serial.print(F(" -> "));
+  Serial.println(sw.stableState ? F("HIGH") : F("LOW"));
+}
+
+void updateLiveSwitchMonitor() {
+  while (Serial.available() > 0) {
+    char c = Serial.read();
+    if (c == 'm' || c == 'M') {
+      liveMonitorEnabled = !liveMonitorEnabled;
+      Serial.print(millis());
+      Serial.print(F(" ms | Live monitor "));
+      Serial.println(liveMonitorEnabled ? F("ON") : F("OFF"));
+    }
+  }
+  if (!liveMonitorEnabled) return;
+
+  if (swA2Home.changed()) reportSwitch(F("A2_HOME"), swA2Home);
+  if (swA2Far.changed())  reportSwitch(F("A2_FAR"),  swA2Far);
+  if (swA3Home.changed()) reportSwitch(F("A3_HOME"), swA3Home);
+  if (swA3Far.changed())  reportSwitch(F("A3_FAR"),  swA3Far);
+  if (swStart.changed())  reportSwitch(F("START"),   swStart);
+  if (swStop.changed())   reportSwitch(F("STOP"),    swStop);
+  if (swPause.changed())  reportSwitch(F("PAUSE"),   swPause);
+}
+
+// ============================================================
+// E-STOP HANDLING (level-held active HIGH)
+// ============================================================
+void updateEStop() {
+  estopActive = (swStop.stableState == STOP_ACTIVE_LEVEL);
+
+  if (estopActive && !estopWasActive) {
+    // Snapshot for Option A resume
+    a2LastPosBeforeStop = axis2.currentPosition();
+    a3LastPosBeforeStop = axis3.currentPosition();
+    a2TargetBeforeStop  = axis2.targetPosition();
+    a3TargetBeforeStop  = axis3.targetPosition();
+    axis2StateBeforeStop = axis2State;
+    cyclePhaseBeforeStop = cyclePhase;
+    halfCycleIndexBeforeStop = halfCycleIndexMod6;
+    halfCycleDownBeforeStop = halfCycleDown;
+    halfMovesBeforeStop = halfMovesRemaining;
+    camNameBeforeStop = cameraTargetName;
+
+    setDriversEnabled(false);
+    pauseLatched = false;
+    axis1Started = false;
+
+    logMsg(F("E-STOP ACTIVE: drivers DISABLED, motion halted."));
+  }
+
+  if (!estopActive && estopWasActive) {
+    estopRecoveryNeeded = true;
+    setDriversEnabled(false);
+    pauseLatched = false;
+    runCommanded = false;
+    pendingRun = false;
+
+    setAxis2State(A2_ESTOP_WAIT_START);
+    logMsg(F("E-STOP RELEASED: press START to recover."));
+  }
+
+  estopWasActive = estopActive;
+}
+
+// ============================================================
+// RESUME AFTER E-STOP (Option A)
+// ============================================================
+void resumeAfterEStopIfPending() {
+  if (!resumeFromEStopPending) return;
+
+  // Restore cycle bookkeeping (force safe camera-align first)
+  halfMovesRemaining = halfMovesBeforeStop;
+  halfCycleIndexMod6 = halfCycleIndexBeforeStop;
+  halfCycleDown      = halfCycleDownBeforeStop;
+  cyclePhase         = CP_PREP_CAMERA;
+  cameraCommanded    = false;
+
+  // Restore intended camera target for this half-cycle
+  cameraTargetName = camNameBeforeStop;
+  axis3.moveTo(a3TargetBeforeStop);
+
+  // Restore axis2 target for the in-progress half-cycle
+  axis2.moveTo(a2TargetBeforeStop);
+
+  setAxis2State(A2_CYCLING);
+  logMsg(F("RESUME: camera align then continue cycling."));
+
+  resumeFromEStopPending = false;
+}
+
+// ============================================================
+// PAUSE_RUN toggle (press+release toggles pause)
+// ============================================================
+void updatePauseToggle() {
+  if (swPause.fellToNcReleased()) {
+
+    if (estopActive) {
+      logMsg(F("PAUSE ignored (E-STOP active)."));
+      return;
+    }
+
+    if (axis2State == A2_ESTOP_PAUSED_WAIT_PAUSE) {
+      pauseLatched = false;
+      resumeAfterEStopIfPending();
+      return;
+    }
+
+    if (estopRecoveryNeeded) {
+      logMsg(F("PAUSE ignored (press START to recover)."));
+      return;
+    }
+
+    pauseLatched = !pauseLatched;
+    logMsg(pauseLatched ? F("PAUSE: motion paused.") : F("PAUSE: motion resumed."));
+  }
+}
+
+// ============================================================
+// START LOGIC (Option B + E-STOP recovery)
 // ============================================================
 void updateStartLogic() {
-  // Arm only after START is seen released (LOW). Prevents auto-start on broken wire (HIGH).
-  if (!startArmed && swStart.released()) {
+  if (!startArmed && swStart.ncReleased()) {
     startArmed = true;
-    logMsg(F("START armed (seen released/normal state)."));
+    logMsg(F("START armed."));
   }
   if (!startArmed) return;
 
-  if (swStart.roseToPressed()) {
-    if (!programStarted) {
-      programStarted = true;
-      runCommanded   = false;
-      pendingRun     = false;
+  if (!swStart.roseToNcPressed()) return;
 
-      axis2Calibrated = false;
-      axis1Started    = false;
-      cycleEndpointsValid = false;
+  // During post-recovery pause wait, START does nothing (must use PAUSE_RUN)
+  if (axis2State == A2_ESTOP_PAUSED_WAIT_PAUSE) {
+    logMsg(F("START ignored: waiting for PAUSE_RUN after recovery."));
+    return;
+  }
 
-      logMsg(F("START: First press -> begin calibration."));
-    } else if (!runCommanded) {
-      if (axis2Calibrated) {
-        runCommanded = true;
-        logMsg(F("START: Second press -> RUN (cycling)."));
+  // Start recovery after E-STOP released
+  if (estopRecoveryNeeded && !estopActive) {
+    setDriversEnabled(true);
+
+    // Load stored travels; do not remeasure unless none exist
+    if (a2MaxPos <= 0 || a3MaxPos <= 0) {
+      long a2Stored, a3Stored;
+      if (loadTravelFromEEPROM(a2Stored, a3Stored)) {
+        a2TravelSteps = a2Stored; a2MinPos = 0; a2MaxPos = a2TravelSteps;
+        a3TravelSteps = a3Stored; a3MinPos = 0; a3MaxPos = a3TravelSteps;
+        axis2Calibrated = true;
+        axis3Calibrated = true;
+
+        // Recompute camera positions
+        cameraLowPos   = a3MinPos + cameraLowOffsetSteps;
+        cameraLevelPos = a3MinPos + (a3MaxPos / 2);
+        cameraHighPos  = a3MaxPos - cameraHighOffsetSteps;
+
+        logMsg(F("Recovery: travels loaded from EEPROM."));
       } else {
-        pendingRun = true;
-        logMsg(F("START: Second press queued (RUN after calibration)."));
+        logMsg(F("Recovery: no stored travel. Recalibrating."));
+        programStarted = true;
+        axis2Calibrated = false;
+        axis3Calibrated = false;
+        setAxis2State(A2_INIT);
+        estopRecoveryNeeded = false;
+        return;
       }
+    }
+
+    logMsg(F("START: E-STOP recovery (rehome A2/A3, return last)."));
+    setAxis2State(A2_ESTOP_REHOME);
+    estopRecoveryNeeded = false;
+    return;
+  }
+
+  // Optional: START resumes normal pause
+  if (pauseLatched) {
+    pauseLatched = false;
+    logMsg(F("START: resumed from PAUSE."));
+    return;
+  }
+
+  // Normal Option B
+  if (!programStarted) {
+    programStarted = true;
+    runCommanded = false;
+    pendingRun = false;
+    axis2Calibrated = false;
+    axis3Calibrated = false;
+
+    logMsg(F("START: begin calibration."));
+    setAxis2State(A2_INIT);
+  }
+  else if (!runCommanded) {
+    if (axis2Calibrated && axis3Calibrated) {
+      runCommanded = true;
+      logMsg(F("START: RUN (cycling)."));
+      setAxis2State(A2_POSITION_FOR_RUN);
+    } else {
+      pendingRun = true;
+      logMsg(F("START: RUN queued until calibration done."));
     }
   }
 }
 
 // ============================================================
-// AXIS1 UPDATE (starts only after Axis2 calibrated)
+// AXIS 3 CALIBRATION (runs alongside Axis2 calibration)
+// ============================================================
+void updateAxis3Calibration() {
+  if (axis3Calibrated) return;
+
+  switch (axis3CalState) {
+    case A3C_IDLE:
+      break;
+
+    case A3C_HOME_TOWARD_SWITCH:
+      axis3.setSpeed(-abs(axis3HomeSpeed));
+      axis3.runSpeed();
+      if (swA3Home.ncPressed()) {
+        axis3.setCurrentPosition(0);
+        axis3.moveTo(axis3BackoffSteps);
+        axis3CalState = A3C_HOME_BACKOFF;
+      }
+      break;
+
+    case A3C_HOME_BACKOFF:
+      axis3.run();
+      if (axis3.distanceToGo() == 0) {
+        axis3CalState = A3C_SEEK_FAR_SWITCH;
+      }
+      break;
+
+    case A3C_SEEK_FAR_SWITCH:
+      axis3.setSpeed(+abs(axis3HomeSpeed));
+      axis3.runSpeed();
+      if (swA3Far.ncPressed()) {
+        a3MaxPos = axis3.currentPosition();
+        a3MinPos = 0;
+        a3TravelSteps = a3MaxPos;
+
+        axis3.moveTo(a3MaxPos - axis3BackoffSteps);
+        axis3CalState = A3C_FAR_BACKOFF;
+      }
+      break;
+
+    case A3C_FAR_BACKOFF:
+      axis3.run();
+      if (axis3.distanceToGo() == 0) {
+        axis3CalState = A3C_READY;
+      }
+      break;
+
+    case A3C_READY: {
+      axis3Calibrated = (a3MaxPos > 0);
+
+      cameraLowPos   = a3MinPos + cameraLowOffsetSteps;
+      cameraLevelPos = a3MinPos + (a3MaxPos / 2);
+      cameraHighPos  = a3MaxPos - cameraHighOffsetSteps;
+
+      if (cameraLowPos < a3MinPos) cameraLowPos = a3MinPos;
+      if (cameraHighPos > a3MaxPos) cameraHighPos = a3MaxPos;
+      if (cameraLevelPos < a3MinPos) cameraLevelPos = a3MinPos;
+      if (cameraLevelPos > a3MaxPos) cameraLevelPos = a3MaxPos;
+
+      break;
+    }
+  }
+}
+
+// ============================================================
+// AXIS1 UPDATE
+// Axis1 runs ONLY while Axis2 is actively CYCLING (your requirement)
 // ============================================================
 void updateAxis1() {
-  if (!programStarted) return;
-  if (!axis2Calibrated) return;
-  if (axis2State == A2_ERROR) return;
+  if (!motionAllowed()) return;
+  if (!axis2Calibrated || !axis3Calibrated) return;
+  if (axis2State != A2_CYCLING) return;
 
   axis1.setMaxSpeed(axis1MaxSpeed);
   axis1.setAcceleration(axis1Accel);
@@ -374,7 +707,7 @@ void updateAxis1() {
     axis1.setCurrentPosition(0);
     axis1.move(axis1Dir * 200000000L);
     axis1Started = true;
-    logMsg(F("Axis1 started."));
+    logMsg(F("Axis1 started (Axis2 CYCLING)."));
   }
 
   if (axis1.distanceToGo() == 0) {
@@ -384,27 +717,43 @@ void updateAxis1() {
 }
 
 // ============================================================
-// AXIS2 UPDATE (state machine)
+// AXIS2 CYCLING HELPERS
+// ============================================================
+void beginCameraMoveForHalfCycle(uint8_t idx) {
+  cameraTargetName = cameraPattern[idx % 6];
+  axis3.moveTo(cameraPosToSteps(cameraTargetName));
+  cameraCommanded = true;
+}
+
+// ============================================================
+// AXIS2 UPDATE (calibration + cycling coordination with Axis3)
 // ============================================================
 void updateAxis2() {
+  if (!motionAllowed()) return;
+
   switch (axis2State) {
 
     case A2_WAIT_FOR_START:
-      if (programStarted) setAxis2State(A2_INIT);
       break;
 
-    case A2_INIT:
+    case A2_INIT: {
       axis2.setMaxSpeed(axis2MaxSpeed);
       axis2.setAcceleration(axis2Accel);
+
+      axis3.setMaxSpeed(axis3MaxSpeed);
+      axis3.setAcceleration(axis3Accel);
+
+      axis3CalState = A3C_HOME_TOWARD_SWITCH;
+      axis3Calibrated = false;
+
       setAxis2State(A2_HOME_TOWARD_SWITCH);
       break;
+    }
 
     case A2_HOME_TOWARD_SWITCH:
-      // Flip sign if your homing direction is opposite
       axis2.setSpeed(-abs(axis2HomeSpeed));
       axis2.runSpeed();
-
-      if (swHome.pressed()) {
+      if (swA2Home.ncPressed()) {
         axis2.setCurrentPosition(0);
         axis2.moveTo(axis2BackoffSteps);
         setAxis2State(A2_HOME_BACKOFF);
@@ -419,27 +768,28 @@ void updateAxis2() {
       break;
 
     case A2_DECIDE_MEASURE_OR_USE_EEPROM: {
-      // clearEepromAndUseRAM=true means: invalidate each startup and force re-measure
       if (clearEepromAndUseRAM) {
         invalidateEEPROM();
-        logMsg(F("EEPROM invalidated (clearEepromAndUseRAM=true). Measuring travel..."));
+        logMsg(F("EEPROM invalidated. Measuring A2/A3 travels..."));
         setAxis2State(A2_SEEK_FAR_SWITCH);
         break;
       }
 
-      long stored;
-      if (loadTravelFromEEPROM(stored)) {
-        axis2TravelSteps = stored;
-        axis2MinPos = 0;
-        axis2MaxPos = axis2TravelSteps;
+      long a2Stored, a3Stored;
+      if (loadTravelFromEEPROM(a2Stored, a3Stored)) {
+        a2TravelSteps = a2Stored; a2MinPos = 0; a2MaxPos = a2TravelSteps;
+        a3TravelSteps = a3Stored; a3MinPos = 0; a3MaxPos = a3TravelSteps;
 
-        Serial.print(millis());
-        Serial.print(F(" ms | EEPROM travel loaded: "));
-        Serial.println(axis2TravelSteps);
+        axis2Calibrated = true;
+        axis3Calibrated = true;
+
+        cameraLowPos   = a3MinPos + cameraLowOffsetSteps;
+        cameraLevelPos = a3MinPos + (a3MaxPos / 2);
+        cameraHighPos  = a3MaxPos - cameraHighOffsetSteps;
 
         setAxis2State(A2_READY);
       } else {
-        logMsg(F("No valid EEPROM travel. Measuring travel..."));
+        logMsg(F("No valid EEPROM travel. Measuring A2/A3 travels..."));
         setAxis2State(A2_SEEK_FAR_SWITCH);
       }
       break;
@@ -448,25 +798,18 @@ void updateAxis2() {
     case A2_SEEK_FAR_SWITCH:
       axis2.setSpeed(+abs(axis2HomeSpeed));
       axis2.runSpeed();
+      if (swA2Far.ncPressed()) {
+        a2MaxPos = axis2.currentPosition();
+        a2MinPos = 0;
+        a2TravelSteps = a2MaxPos;
 
-      if (swFar.pressed()) {
-        axis2MaxPos = axis2.currentPosition();
-        axis2MinPos = 0;
-        axis2TravelSteps = axis2MaxPos - axis2MinPos;
-
-        Serial.print(millis());
-        Serial.print(F(" ms | Measured travel steps: "));
-        Serial.println(axis2TravelSteps);
-
-        if (axis2TravelSteps <= 0) {
-          logMsg(F("ERROR: Measured travel <= 0"));
+        if (a2TravelSteps <= 0) {
+          logMsg(F("ERROR: A2 travel <= 0"));
           setAxis2State(A2_ERROR);
           break;
         }
 
-        axis2.moveTo(axis2MaxPos - axis2BackoffSteps);
-        saveTravelToEEPROM(axis2TravelSteps);
-        logMsg(F("Travel saved to EEPROM."));
+        axis2.moveTo(a2MaxPos - axis2BackoffSteps);
         setAxis2State(A2_FAR_BACKOFF);
       }
       break;
@@ -474,147 +817,241 @@ void updateAxis2() {
     case A2_FAR_BACKOFF:
       axis2.run();
       if (axis2.distanceToGo() == 0) {
+        axis2Calibrated = true;
         setAxis2State(A2_READY);
       }
       break;
 
-    case A2_READY:
-      cycleMinPos = axis2MinPos + offsetFromEndsSteps;
-      cycleMaxPos = axis2MaxPos - offsetFromEndsSteps;
+    case A2_READY: {
+      // Wait until Axis3 calibration finishes if measuring
+      if (!axis3Calibrated) break;
 
-      if (axis2MaxPos <= 0 || cycleMaxPos <= cycleMinPos) {
-        logMsg(F("ERROR: Invalid soft endpoints (offset too large)."));
+      a2CycleMin = a2MinPos + offsetFromEndsSteps;
+      a2CycleMax = a2MaxPos - offsetFromEndsSteps;
+
+      if (a2CycleMax <= a2CycleMin) {
+        logMsg(F("ERROR: A2 soft range invalid (offset too large)."));
         setAxis2State(A2_ERROR);
         break;
       }
 
-      cycleEndpointsValid = true;
-      axis2Calibrated = true;
+      // Save both travels when known
+      if (a2TravelSteps > 0 && a3TravelSteps > 0) {
+        saveTravelToEEPROM(a2TravelSteps, a3TravelSteps);
+      }
 
-      Serial.print(millis());
-      Serial.print(F(" ms | Axis2 calibrated. Soft range: "));
-      Serial.print(cycleMinPos);
-      Serial.print(F(" .. "));
-      Serial.println(cycleMaxPos);
-
-      if (pendingRun) {
+      // If run was queued, promote it now
+      if (pendingRun && axis2Calibrated && axis3Calibrated) {
         runCommanded = true;
         pendingRun = false;
-        logMsg(F("Pending RUN accepted after calibration."));
-      } else {
-        logMsg(F("Calibrated. Waiting for RUN (second START press)."));
+        setAxis2State(A2_POSITION_FOR_RUN);
       }
 
-      setAxis2State(A2_WAIT_TO_RUN);
+      // Otherwise remain in READY waiting for START second press
       break;
+    }
 
-    case A2_WAIT_TO_RUN:
-      if (runCommanded) {
-        if (!cycleEndpointsValid) {
-          logMsg(F("ERROR: cycleEndpointsValid=false"));
-          setAxis2State(A2_ERROR);
-          break;
-        }
+    case A2_POSITION_FOR_RUN: {
+      // Move Axis2 to cycleMax so half-cycle 0 is DOWN (cycleMax -> cycleMin)
+      axis2.moveTo(a2CycleMax);
 
-        long pos = axis2.currentPosition();
-        long distToMin = labs(pos - cycleMinPos);
-        long distToMax = labs(pos - cycleMaxPos);
-        long firstTarget = (distToMin <= distToMax) ? cycleMinPos : cycleMaxPos;
+      // Initialize cycle bookkeeping
+      halfMovesRemaining = cycleCount * 2;
+      halfCycleIndexMod6 = 0;
+      halfCycleDown = true;  // half-cycle 0 is DOWN
+      cyclePhase = CP_PREP_CAMERA;
+      cameraCommanded = false;
 
-        axis2.moveTo(firstTarget);
-        halfMovesRemaining = cycleCount * 2;
-
-        Serial.print(millis());
-        Serial.print(F(" ms | Cycling start. Half-moves: "));
-        Serial.println(halfMovesRemaining);
-
-        setAxis2State(A2_CYCLING);
-      }
+      setAxis2State(A2_CYCLING);
       break;
+    }
 
-    case A2_CYCLING:
+    case A2_CYCLING: {
+      // Always keep steppers serviced
       axis2.run();
+      axis3.run();
 
-      if (axis2.distanceToGo() == 0) {
-        if (halfMovesRemaining > 0) {
+      if (!runCommanded) break;
+      if (halfMovesRemaining <= 0) {
+        axis2.stop();
+        break;
+      }
+
+      // Ensure Axis2 reaches cycleMax before starting half-cycle 0
+      if (halfMovesRemaining == cycleCount * 2 && halfCycleIndexMod6 == 0 && cyclePhase == CP_PREP_CAMERA) {
+        if (axis2.distanceToGo() != 0) break;
+      }
+
+      // ---- Start of half-cycle N: move Axis3 first (this includes half-cycle 0) ----
+      if (cyclePhase == CP_PREP_CAMERA) {
+        if (!cameraCommanded) {
+          beginCameraMoveForHalfCycle(halfCycleIndexMod6);
+        }
+        if (axis3.distanceToGo() == 0) {
+          // Camera position ready; now start the axis2 half-cycle move
+          cyclePhase = CP_MOVE_AXIS2;
+          cameraCommanded = false;
+
+          long nextTarget = halfCycleDown ? a2CycleMin : a2CycleMax;
+          axis2.moveTo(nextTarget);
+        }
+      }
+      else { // CP_MOVE_AXIS2
+        axis2.run();
+        if (axis2.distanceToGo() == 0) {
+          // Half-cycle complete
           halfMovesRemaining--;
 
-          long pos = axis2.currentPosition();
-          long nextTarget = (labs(pos - cycleMinPos) < labs(pos - cycleMaxPos)) ? cycleMaxPos : cycleMinPos;
-          axis2.moveTo(nextTarget);
-
-          Serial.print(millis());
-          Serial.print(F(" ms | Cycle move. Half-moves remaining: "));
-          Serial.println(halfMovesRemaining);
-        } else {
-          axis2.stop();
-          logMsg(F("Cycling complete."));
+          if (halfMovesRemaining > 0) {
+            halfCycleDown = !halfCycleDown;
+            halfCycleIndexMod6 = (halfCycleIndexMod6 + 1) % 6;
+            cyclePhase = CP_PREP_CAMERA;
+          }
         }
       }
 
-      // Hard safety
-      if (swHome.pressed() || swFar.pressed()) {
-        axis2.stop();
-        logMsg(F("ERROR: Limit hit during cycling."));
+      // Safety: if A2 hits a hard limit during cycling
+      if (swA2Home.ncPressed() || swA2Far.ncPressed()) {
+        logMsg(F("ERROR: A2 limit hit during cycling."));
         setAxis2State(A2_ERROR);
       }
+
       break;
+    }
 
     case A2_ERROR:
       axis2.stop();
+      axis3.stop();
+      break;
+
+    // ================= E-STOP RECOVERY STATES =================
+
+    case A2_ESTOP_WAIT_START:
+      break;
+
+    case A2_ESTOP_REHOME:
+      // Re-home BOTH A2 and A3 (no measuring)
+      axis2.setSpeed(-abs(axis2HomeSpeed));
+      axis3.setSpeed(-abs(axis3HomeSpeed));
+      axis2.runSpeed();
+      axis3.runSpeed();
+
+      if (swA2Home.ncPressed() && swA3Home.ncPressed()) {
+        axis2.setCurrentPosition(0);
+        axis3.setCurrentPosition(0);
+        axis2.moveTo(axis2BackoffSteps);
+        axis3.moveTo(axis3BackoffSteps);
+        setAxis2State(A2_ESTOP_REHOME_BACKOFF);
+      }
+      break;
+
+    case A2_ESTOP_REHOME_BACKOFF:
+      axis2.run();
+      axis3.run();
+      if (axis2.distanceToGo() == 0 && axis3.distanceToGo() == 0) {
+        long a2Target = a2LastPosBeforeStop;
+        if (a2Target < 0) a2Target = 0;
+        if (a2MaxPos > 0 && a2Target > a2MaxPos) a2Target = a2MaxPos;
+
+        long a3Target = a3LastPosBeforeStop;
+        if (a3Target < 0) a3Target = 0;
+        if (a3MaxPos > 0 && a3Target > a3MaxPos) a3Target = a3MaxPos;
+
+        axis2.moveTo(a2Target);
+        axis3.moveTo(a3Target);
+        setAxis2State(A2_ESTOP_RETURN_LAST);
+      }
+      break;
+
+    case A2_ESTOP_RETURN_LAST:
+      axis2.run();
+      axis3.run();
+      if (axis2.distanceToGo() == 0 && axis3.distanceToGo() == 0) {
+        pauseLatched = true;
+        resumeFromEStopPending = true;
+
+        // restore snapshots for pending resume
+        halfMovesBeforeStop = halfMovesRemaining;
+        logMsg(F("Recovery complete: PAUSED; press PAUSE_RUN."));
+        setAxis2State(A2_ESTOP_PAUSED_WAIT_PAUSE);
+      }
+      break;
+
+    case A2_ESTOP_PAUSED_WAIT_PAUSE:
+      // Wait; PAUSE_RUN will call resumeAfterEStopIfPending()
       break;
   }
 }
 
 // ============================================================
-// SETUP & LOOP
+// SETUP / LOOP
 // ============================================================
 void setup() {
   Serial.begin(115200);
-  logMsg(F("Boot."));
 
+  // Driver enables
   pinMode(A1_EN_PIN, OUTPUT);
   pinMode(A2_EN_PIN, OUTPUT);
-  enableDriver(A1_EN_PIN, true);
-  enableDriver(A2_EN_PIN, true);
+  pinMode(A3_EN_PIN, OUTPUT);
+  setDriversEnabled(true);
 
-  swHome.begin(LIM_HOME_PIN);
-  swFar.begin(LIM_FAR_PIN);
+  // Switches
+  swA2Home.begin(LIM_HOME_PIN);
+  swA2Far.begin(LIM_FAR_PIN);
+  swA3Home.begin(A3_HOME_PIN);
+  swA3Far.begin(A3_FAR_PIN);
   swStart.begin(START_PIN);
+  swStop.begin(STOP_PIN);
+  swPause.begin(PAUSE_PIN);
 
+  // Step pulse widths
   axis1.setMinPulseWidth(2);
   axis2.setMinPulseWidth(2);
+  axis3.setMinPulseWidth(2);
 
-  // Initial state
-  programStarted = false;
-  runCommanded   = false;
-  pendingRun     = false;
-  startArmed     = false;
+  // LCD init
+  lcd.begin(20, 4);
+  lcd.clear();
+  lcdWriteLine(0, "BodyScanner Control");
+  lcdWriteLine(1, "Axis3 Added");
+  lcdWriteLine(2, "Press START");
+  lcdWriteLine(3, "");
 
-  axis2Calibrated = false;
-  axis1Started    = false;
+  logMsg(F("Boot. Axis3 enabled."));
 
-  axis2State = A2_WAIT_FOR_START;
-  logStateChange(axis2State);
-
-  // Startup diagnostics
-  printStartupDiagnostics();
-
-  logMsg(F("Ready: press START once to calibrate, press again to run cycles."));
-  logMsg(F("Tip: send 'm' to toggle live switch monitor."));
+  setAxis2State(A2_WAIT_FOR_START);
 }
 
 void loop() {
-  // Update debounced switches first
-  swHome.update();
-  swFar.update();
+  // Debounce updates
+  swA2Home.update();
+  swA2Far.update();
+  swA3Home.update();
+  swA3Far.update();
   swStart.update();
+  swStop.update();
+  swPause.update();
 
-  // Live monitor + optional serial command toggle
   updateLiveSwitchMonitor();
 
-  // Start logic and motion updates
+  // E-stop highest priority
+  updateEStop();
+
+  // Pause toggle
+  updatePauseToggle();
+
+  // Start logic
   updateStartLogic();
-  updateAxis2();
-  updateAxis1();
+
+  // Axis3 calibration progresses in parallel when active
+  updateAxis3Calibration();
+
+  // Axis2 main state machine (includes camera coordination)
+  if (motionAllowed()) {
+    updateAxis2();
+    updateAxis1();
+  }
+
+  // LCD refresh
+  updateLCD();
 }
