@@ -5,49 +5,101 @@
 // ============================================================
 // PIN DEFINITIONS
 // ============================================================
-// Axis 1 (turntable)
-const uint8_t A1_STEP_PIN = 5;
-const uint8_t A1_DIR_PIN  = 4;
-const uint8_t A1_EN_PIN   = 6;   // set to 255 if not used
+// Axis 1 (Turntable)
+const uint8_t A1_DIR_O_PIN  = 22;
+const uint8_t A1_PUL_O_PIN  = 23;
+const uint8_t A1_ENA_O_PIN  = 24;   // set to 255 if not used
+const uint8_t A1_PEND_I_PIN = 25;  //  (In) CL86T PEND Pin
+const uint8_t A2_ALM_I_PIN  = 26;  //  (In) CL86T ALM Pin
 
-// Axis 2 (linear)
-const uint8_t A2_STEP_PIN = 8;
-const uint8_t A2_DIR_PIN  = 7;
-const uint8_t A2_EN_PIN   = 9;   // set to 255 if not used
+// Axis 1 Switches
+const uint8_t A1_ROTP_I_PIN  = 27;   // (In) Turntable rotation position switch
 
-// Axis 3 (camera)
-const uint8_t A3_STEP_PIN = 11;
-const uint8_t A3_DIR_PIN  = 10;
-const uint8_t A3_EN_PIN   = 12;
 
-// Axis 2 limit switches (NC)
-const uint8_t LIM_HOME_PIN = 23;  // home side (NC)
-const uint8_t LIM_FAR_PIN  = 22;  // far side (NC)
+// Axis 2 (Linear Sled)
+const uint8_t A2_DIR_O_PIN  = 30;   
+const uint8_t A2_PUL_O_PIN  = 31;
+const uint8_t A2_ENA_O_PIN  = 32;   // set to 255 if not used
+
+// Axis 2 switches (NC)
+const uint8_t A2_HOME_I_PIN = 34;  // home side (NC)
+const uint8_t A2_FAR_I_PIN  = 35;  // far side (NC)
+
+
+// Axis 3 (Camera Tilt)
+const uint8_t A3_DIR_O_PIN  = 38;
+const uint8_t A3_PUL_O_PIN  = 39;
+const uint8_t A3_ENA_O_PIN  = 40;
 
 // Axis 3 switches (NC)
-const uint8_t A3_HOME_PIN  = 30;  // home side (NC)
-const uint8_t A3_FAR_PIN   = 31;  // far side (NC)
+const uint8_t A3_HOME_I_PIN = 36;  // home side (NC)
+const uint8_t A3_FAR_I_PIN  = 37;  // far side (NC)
 
-// Start / Stop / Pause
-const uint8_t START_PIN = 24;     // NC
-const uint8_t STOP_PIN  = 28;     // E-Stop (active HIGH)
-const uint8_t PAUSE_PIN = 29;     // NC momentary
+
+
+
+// Control Interface
+const uint8_t START_I_PIN = 62;     // Change to Ready/Arm/Calibration something like that.
+const uint8_t ESTOP_I_PIN = 63;     // E-Stop (active HIGH)
+const uint8_t PAUSE_I_PIN = 64;     // NC momentary
+
+// Control Panel LEDs
+const uint8_t CP_BTNLED_BLUE_O_PIN = ;  // In Init state while solid. 
+const uint8_t CP_BTNLED_GREEN_O_PIN = ;  // Scan state  Solid running Scan.  Blinks when in Pause State.
+const uint8_t CP_BTNLED_YELLOW_O_PIN = ;  // Solid in Error state.
+const uint8_t CP_BTNLED_RED_O_PIN = ;  // Solid in E-Stop state.
+
+const uint8_t CP_BTN_INIT_I_PIN = ;  // Begin Home and Limit checks.
+const uint8_t CP_BTN_RUN_I_PIN = ;  // Start Scan.  Pause Scan.
+const uint8_t CP_BTN_PAUSE_I_PIN = ;  // ????
+const uint8_t CP_BTN_CANCEL_I_PIN = ;  // Red button.  Stop scan and go to Ready State
+
 
 // ============================================================
 // LCD PINS (PER YOUR ASSIGNMENTS)
 // ============================================================
-const uint8_t LCD_RS = 40;
-const uint8_t LCD_EN = 41;
-const uint8_t LCD_D4 = 42;
-const uint8_t LCD_D5 = 43;
-const uint8_t LCD_D6 = 44;
-const uint8_t LCD_D7 = 45;
+const uint8_t LCD_RS = 48;
+const uint8_t LCD_EN = 49;
+const uint8_t LCD_D4 = 50;
+const uint8_t LCD_D5 = 51;
+const uint8_t LCD_D6 = 52;
+const uint8_t LCD_D7 = 53;
 
 LiquidCrystal lcd(LCD_RS, LCD_EN, LCD_D4, LCD_D5, LCD_D6, LCD_D7);
 
 // ============================================================
 // STATE ENUMS (MUST BE EARLY)
 // ============================================================
+enum SystemState : uint8_t {
+  SYSST_INIT,
+  SYSST_READY,
+  SYSST_CONFIG,
+  SYSST_SCAN,
+  SYSST_PAUSE,
+  SYSST_ESTOP,
+  SYSST_ERROR,
+  SYSST_TEST
+};
+
+enum StateInitActions : uint8_t {};
+enum StateReadyActions : uint8_t {};
+enum StateConfigActions : uint8_t {};
+enum StateScanActions : uint8_t {};
+enum StatePauseActions : uint8_t {};
+enum StateEstopActions : uint8_t {};
+enum StateErrorActions : uint8_t {};
+enum StateTestActions : uint8_t {};
+
+enum StateInitChangeStates : uint8_t { SYSST_READY };
+enum StateReadyChangeStates : uint8_t { SYSST_CONFIG, SYSST_SCAN, SYSST_TEST };
+enum StateConfigChangeStates : uint8_t { SYSST_READY };
+enum StateScanChangeStates : uint8_t { SYSST_READY, SYSST_PAUSE, SYSST_ESTOP, SYSST_ERROR };
+enum StatePauseChangeStates : uint8_t { SYSST_SCAN, SYSST_READY };
+enum StateEstopChangeStates : uint8_t { SYSST_ERROR };
+enum StateErrorChangeStates : uint8_t { SYSST_READY, SYSST_SCAN };
+enum StateTestChangeStates : uint8_t { SYSST_READY };
+
+
 enum Axis2State : uint8_t {
   A2_WAIT_FOR_START,
   A2_INIT,
@@ -78,7 +130,11 @@ enum Axis3CalState : uint8_t {
   A3C_READY
 };
 
-enum CameraPos : uint8_t { CAM_LOW, CAM_LEVEL, CAM_HIGH };
+enum CameraPos : uint8_t {
+  CAM_LOW,
+  CAM_LEVEL,
+  CAM_HIGH
+};
 
 enum CyclePhase : uint8_t {
   CP_PREP_CAMERA,   // move A3 to next camera position
@@ -204,9 +260,9 @@ void invalidateEEPROM() {
 // ============================================================
 // STEPPERS
 // ============================================================
-AccelStepper axis1(AccelStepper::DRIVER, A1_STEP_PIN, A1_DIR_PIN);
-AccelStepper axis2(AccelStepper::DRIVER, A2_STEP_PIN, A2_DIR_PIN);
-AccelStepper axis3(AccelStepper::DRIVER, A3_STEP_PIN, A3_DIR_PIN);
+AccelStepper axis1(AccelStepper::DRIVER, A1_PUL_O_PIN, A1_DIR_O_PIN);
+AccelStepper axis2(AccelStepper::DRIVER, A2_PUL_O_PIN, A2_DIR_O_PIN);
+AccelStepper axis3(AccelStepper::DRIVER, A3_PUL_O_PIN, A3_DIR_O_PIN);
 
 // ============================================================
 // GLOBAL STATE
@@ -347,9 +403,9 @@ void enableDriver(uint8_t enPin, bool enable) {
 }
 
 void setDriversEnabled(bool enabled) {
-  enableDriver(A1_EN_PIN, enabled);
-  enableDriver(A2_EN_PIN, enabled);
-  enableDriver(A3_EN_PIN, enabled);
+  enableDriver(A1_ENA_O_PIN, enabled);
+  enableDriver(A2_ENA_O_PIN, enabled);
+  enableDriver(A3_ENA_O_PIN, enabled);
 }
 
 // ============================================================
@@ -990,19 +1046,19 @@ void setup() {
   Serial.begin(115200);
 
   // Driver enables
-  pinMode(A1_EN_PIN, OUTPUT);
-  pinMode(A2_EN_PIN, OUTPUT);
-  pinMode(A3_EN_PIN, OUTPUT);
+  pinMode(A1_ENA_O_PIN, OUTPUT);
+  pinMode(A2_ENA_O_PIN, OUTPUT);
+  pinMode(A3_ENA_O_PIN, OUTPUT);
   setDriversEnabled(true);
 
   // Switches
-  swA2Home.begin(LIM_HOME_PIN);
-  swA2Far.begin(LIM_FAR_PIN);
-  swA3Home.begin(A3_HOME_PIN);
-  swA3Far.begin(A3_FAR_PIN);
-  swStart.begin(START_PIN);
-  swStop.begin(STOP_PIN);
-  swPause.begin(PAUSE_PIN);
+  swA2Home.begin(A2_HOME_I_PIN);
+  swA2Far.begin(A2_FAR_I_PIN);
+  swA3Home.begin(A3_HOME_I_PIN);
+  swA3Far.begin(A3_FAR_I_PIN);
+  swStart.begin(START_I_PIN);
+  swStop.begin(ESTOP_I_PIN);
+  swPause.begin(PAUSE_I_PIN);
 
   // Step pulse widths
   axis1.setMinPulseWidth(2);
